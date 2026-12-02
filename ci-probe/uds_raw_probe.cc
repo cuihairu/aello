@@ -166,9 +166,14 @@ static int probe_spray() {
 // 3. setsockopt(SO_RCVTIMEO / SO_SNDTIMEO) matrix. The duct wire layer applies
 // a per-call timeout before every send()/recv() and macOS runners EINVAL some
 // of these (nightly trace: "setsockopt(timeout) failed: Invalid argument
-// (fd=4 RCV ms=0)" on a fresh alive connection). This probe maps exactly
-// which (socket state x timeval) combinations XNU rejects so the wire layer's
-// best-effort fallback is grounded in observed behavior, not Linux intuition.
+// (fd=4 RCV ms=0)"). This probe maps exactly which (socket state x timeval)
+// combinations XNU rejects so the wire layer's best-effort fallback is
+// grounded in observed behavior, not Linux intuition.
+// macos-15 runner result (run 46979848941): fresh / connected / send-buffer-
+// full sockets accept every timeout including the {0,0} clear; only after the
+// peer closes does setsockopt EINVAL — for both zero and positive timevals.
+// The nightly echo tests lost this race: the server echoes and closes before
+// the client's first recv applies its (zero) timeout.
 static int try_timeout(const char* tag, int fd, int opt, long sec, long usec) {
   // Field-by-field with casts: Darwin's suseconds_t is int, Linux's is long —
   // brace-init narrows and -Wc++11-narrowing rejects the non-constant long on
@@ -197,7 +202,6 @@ static int probe_setsockopt() {
   }
   if (::listen(lfd, 4) != 0) { perror("listen"); return 3; }
 
-  int srv_failures = 0;
   std::thread server([&] {
     int cfd = ::accept(lfd, nullptr, nullptr);
     if (cfd < 0) { perror("accept"); return; }
@@ -208,10 +212,10 @@ static int probe_setsockopt() {
 
   // A. fresh unconnected socket
   int a = make_uds_socket();
-  srv_failures += try_timeout("A fresh", a, SO_RCVTIMEO, 0, 0);
-  srv_failures += try_timeout("A fresh", a, SO_SNDTIMEO, 0, 0);
-  srv_failures += try_timeout("A fresh", a, SO_RCVTIMEO, 1, 0);
-  srv_failures += try_timeout("A fresh", a, SO_SNDTIMEO, 29, 999000);
+  try_timeout("A fresh", a, SO_RCVTIMEO, 0, 0);
+  try_timeout("A fresh", a, SO_SNDTIMEO, 0, 0);
+  try_timeout("A fresh", a, SO_RCVTIMEO, 1, 0);
+  try_timeout("A fresh", a, SO_SNDTIMEO, 29, 999000);
   ::close(a);
 
   int cfd = make_uds_socket();
@@ -219,9 +223,9 @@ static int probe_setsockopt() {
     perror("connect"); return 3;
   }
   // B. connected, peer alive and silent
-  srv_failures += try_timeout("B connected", cfd, SO_RCVTIMEO, 0, 0);
-  srv_failures += try_timeout("B connected", cfd, SO_RCVTIMEO, 1, 0);
-  srv_failures += try_timeout("B connected", cfd, SO_SNDTIMEO, 29, 999000);
+  try_timeout("B connected", cfd, SO_RCVTIMEO, 0, 0);
+  try_timeout("B connected", cfd, SO_RCVTIMEO, 1, 0);
+  try_timeout("B connected", cfd, SO_SNDTIMEO, 29, 999000);
 
   // C. send buffer full: O_NONBLOCK sends until EAGAIN, then set SNDTIMEO
   int fl = ::fcntl(cfd, F_GETFL, 0);
@@ -235,21 +239,22 @@ static int probe_setsockopt() {
   }
   ::fcntl(cfd, F_SETFL, fl);
   std::printf("  [C sndbuf-full] filled %d frames then EAGAIN\n", filled);
-  srv_failures += try_timeout("C sndbuf-full", cfd, SO_SNDTIMEO, 29, 999000);
-  srv_failures += try_timeout("C sndbuf-full", cfd, SO_RCVTIMEO, 0, 0);
+  try_timeout("C sndbuf-full", cfd, SO_SNDTIMEO, 29, 999000);
+  try_timeout("C sndbuf-full", cfd, SO_RCVTIMEO, 0, 0);
 
   // wait out the server hold, then it closes: peer-disconnected state
   ::poll(nullptr, 0, 1300);
   // D. peer closed
-  srv_failures += try_timeout("D peer-closed", cfd, SO_RCVTIMEO, 0, 0);
-  srv_failures += try_timeout("D peer-closed", cfd, SO_SNDTIMEO, 1, 0);
+  try_timeout("D peer-closed", cfd, SO_RCVTIMEO, 0, 0);
+  try_timeout("D peer-closed", cfd, SO_SNDTIMEO, 1, 0);
   ::close(cfd);
   server.join();
   ::close(lfd);
   ::unlink(kPath);
-  // The matrix is observational: any setsockopt outcome is a valid answer, so
-  // the probe fails only on unexpected socket-level breakage upstream.
-  return srv_failures >= 0 ? 0 : 6;
+  // The matrix is observational: any setsockopt outcome is a valid answer
+  // (the table above is the point), so only socket-level breakage upstream
+  // fails the probe via the early returns.
+  return 0;
 }
 
 int main() {
