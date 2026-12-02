@@ -7,6 +7,7 @@
 //      test_channel_pending_channel_count_capped depends on this.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -161,12 +163,99 @@ static int probe_spray() {
   return (frames >= 1500) ? 0 : 5;
 }
 
+// 3. setsockopt(SO_RCVTIMEO / SO_SNDTIMEO) matrix. The duct wire layer applies
+// a per-call timeout before every send()/recv() and macOS runners EINVAL some
+// of these (nightly trace: "setsockopt(timeout) failed: Invalid argument
+// (fd=4 RCV ms=0)" on a fresh alive connection). This probe maps exactly
+// which (socket state x timeval) combinations XNU rejects so the wire layer's
+// best-effort fallback is grounded in observed behavior, not Linux intuition.
+static int try_timeout(const char* tag, int fd, int opt, long sec, long usec) {
+  struct timeval tv {sec, usec};
+  errno = 0;
+  int rc = ::setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv));
+  std::string note;
+  if (rc != 0) note = std::string(" errno=").append(strerror(errno));
+  std::printf("  [%s] setsockopt(%s, {%ld,%ld}) -> %d%s\n", tag,
+              opt == SO_RCVTIMEO ? "RCVTIMEO" : "SNDTIMEO", sec, usec, rc,
+              note.c_str());
+  return rc;
+}
+
+static int probe_setsockopt() {
+  ::unlink(kPath);
+  int lfd = make_uds_socket();
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", kPath);
+  if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    perror("bind"); return 3;
+  }
+  if (::listen(lfd, 4) != 0) { perror("listen"); return 3; }
+
+  int srv_failures = 0;
+  std::thread server([&] {
+    int cfd = ::accept(lfd, nullptr, nullptr);
+    if (cfd < 0) { perror("accept"); return; }
+    // Hold the peer's data unread so its send buffer can be filled.
+    ::poll(nullptr, 0, 1200);
+    ::close(cfd);
+  });
+
+  // A. fresh unconnected socket
+  int a = make_uds_socket();
+  srv_failures += try_timeout("A fresh", a, SO_RCVTIMEO, 0, 0);
+  srv_failures += try_timeout("A fresh", a, SO_SNDTIMEO, 0, 0);
+  srv_failures += try_timeout("A fresh", a, SO_RCVTIMEO, 1, 0);
+  srv_failures += try_timeout("A fresh", a, SO_SNDTIMEO, 29, 999000);
+  ::close(a);
+
+  int cfd = make_uds_socket();
+  if (::connect(cfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    perror("connect"); return 3;
+  }
+  // B. connected, peer alive and silent
+  srv_failures += try_timeout("B connected", cfd, SO_RCVTIMEO, 0, 0);
+  srv_failures += try_timeout("B connected", cfd, SO_RCVTIMEO, 1, 0);
+  srv_failures += try_timeout("B connected", cfd, SO_SNDTIMEO, 29, 999000);
+
+  // C. send buffer full: O_NONBLOCK sends until EAGAIN, then set SNDTIMEO
+  int fl = ::fcntl(cfd, F_GETFL, 0);
+  ::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+  char frame[16];
+  int filled = 0;
+  while (filled < 4000) {
+    ssize_t w = ::send(cfd, frame, sizeof(frame), 0);
+    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+    ++filled;
+  }
+  ::fcntl(cfd, F_SETFL, fl);
+  std::printf("  [C sndbuf-full] filled %d frames then EAGAIN\n", filled);
+  srv_failures += try_timeout("C sndbuf-full", cfd, SO_SNDTIMEO, 29, 999000);
+  srv_failures += try_timeout("C sndbuf-full", cfd, SO_RCVTIMEO, 0, 0);
+
+  // wait out the server hold, then it closes: peer-disconnected state
+  ::poll(nullptr, 0, 1300);
+  // D. peer closed
+  srv_failures += try_timeout("D peer-closed", cfd, SO_RCVTIMEO, 0, 0);
+  srv_failures += try_timeout("D peer-closed", cfd, SO_SNDTIMEO, 1, 0);
+  ::close(cfd);
+  server.join();
+  ::close(lfd);
+  ::unlink(kPath);
+  // The matrix is observational: any setsockopt outcome is a valid answer, so
+  // the probe fails only on unexpected socket-level breakage upstream.
+  return srv_failures >= 0 ? 0 : 6;
+}
+
 int main() {
   std::printf("== raw uds echo ==\n");
   int rc1 = probe_echo();
   std::printf("== raw uds spray ==\n");
   int rc2 = probe_spray();
-  std::printf("== probe done: echo=%s spray=%s ==\n",
-              rc1 == 0 ? "ok" : "FAIL", rc2 == 0 ? "ok" : "FAIL");
-  return (rc1 == 0 && rc2 == 0) ? 0 : 1;
+  std::printf("== raw uds setsockopt matrix ==\n");
+  int rc3 = probe_setsockopt();
+  std::printf("== probe done: echo=%s spray=%s setsockopt=%s ==\n",
+              rc1 == 0 ? "ok" : "FAIL", rc2 == 0 ? "ok" : "FAIL",
+              rc3 == 0 ? "ok" : "FAIL");
+  return (rc1 == 0 && rc2 == 0 && rc3 == 0) ? 0 : 1;
 }
