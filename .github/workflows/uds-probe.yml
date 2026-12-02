@@ -47,7 +47,10 @@ jobs:
       - name: Run failing tests with trace
         env:
           DUCT_UDS_TRACE: "1"
-        run: ${{ steps.bin.outputs.path }} 2>&1 | tee test-output.log
+        # pipefail so duct_tests' nonzero exit is not masked by tee
+        run: |
+          set -o pipefail
+          ${{ steps.bin.outputs.path }} 2>&1 | tee test-output.log
 
       - name: Upload test output
         if: always()
