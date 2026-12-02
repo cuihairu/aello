@@ -186,12 +186,14 @@ Result<void> apply_socket_timeout(SocketHandle fd, bool writing,
   }
   int opt = writing ? SO_SNDTIMEO : SO_RCVTIMEO;
   if (::setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv)) != 0) {
-    const int err = errno;
-    return Status::io_error("setsockopt(timeout) failed: " +
-                            std::string(std::strerror(err)) +
-                            " (fd=" + std::to_string(fd) +
-                            (writing ? " SND" : " RCV") +
-                            " ms=" + std::to_string(timeout.count()) + ")");
+    // Best-effort: newer XNU (GitHub macOS runners) rejects SO_SNDTIMEO /
+    // SO_RCVTIMEO with EINVAL once the peer has disconnected — including the
+    // zero-timeval clear. The follow-up send()/recv() reports the real error
+    // (EOF, EPIPE) anyway, so treating this as fatal turned a routine
+    // close-race into an io_error for every read that lost the race (the UDS
+    // echo tests on nightly). Proceed with whatever timeout is set; a stale
+    // bounded timeout on a dead connection still surfaces kTimeout/kClosed on
+    // the next call instead of a misleading io_error.
   }
 #endif
   return {};
