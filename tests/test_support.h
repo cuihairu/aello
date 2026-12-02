@@ -59,6 +59,13 @@ inline void fail(const char* file, int line, const std::string& msg) {
   ++g_failures;
 }
 
+// Probe helper: dump a Status's code + message to stderr so CI logs show the
+// actual failure reason, not just the boolean expression that was asserted.
+inline void dump_status(const char* tag, const duct::Status& s) {
+  std::cerr << "  [" << tag << "] status=" << duct::to_string(s.code())
+            << " msg=\"" << s.message() << "\"\n";
+}
+
 // Run one test with a progress marker on stderr so a hang (or slow test) is
 // visible in CI logs as the last "[RUN] ..." line.
 #define RUN_TEST(fn)                 \

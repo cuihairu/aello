@@ -28,10 +28,12 @@ void test_uds_echo_one() {
 
   auto server = std::async(std::launch::async, [&]() -> duct::Result<void> {
     auto p = lis_r.value()->accept();
-    if (!p.ok()) return p.status();
+    if (!p.ok()) { dump_status("echo server accept", p.status()); return p.status(); }
     auto msg = p.value()->recv({});
-    if (!msg.ok()) return msg.status();
-    return p.value()->send(msg.value(), {});
+    if (!msg.ok()) { dump_status("echo server recv", msg.status()); return msg.status(); }
+    auto st = p.value()->send(msg.value(), {});
+    if (!st.ok()) dump_status("echo server send", st.status());
+    return st;
   });
 
   // Disable QoS wrapper to exercise the raw uds transport path.
@@ -48,12 +50,14 @@ void test_uds_echo_one() {
   auto st = c.value()->send(duct::Message::from_string("hello-uds"), {});
   EXPECT_TRUE(st.ok());
   if (!st.ok()) {
+    dump_status("echo client send", st.status());
     lis_r.value()->close();
     return;
   }
 
   auto echoed = c.value()->recv({});
   EXPECT_TRUE(echoed.ok());
+  if (!echoed.ok()) dump_status("echo client recv", echoed.status());
   if (echoed.ok()) {
     std::string s(reinterpret_cast<const char*>(echoed.value().data()), echoed.value().size());
     EXPECT_EQ(s, "hello-uds");
@@ -64,6 +68,7 @@ void test_uds_echo_one() {
   if (sst == std::future_status::ready) {
     auto sr = server.get();
     EXPECT_TRUE(sr.ok());
+    if (!sr.ok()) dump_status("echo server result", sr.status());
   }
 
   lis_r.value()->close();
@@ -82,12 +87,12 @@ void test_uds_multi_message_echo() {
 
   auto server = std::async(std::launch::async, [&]() -> duct::Result<void> {
     auto p = lis_r.value()->accept();
-    if (!p.ok()) return p.status();
+    if (!p.ok()) { dump_status("multi server accept", p.status()); return p.status(); }
     for (int i = 0; i < 3; ++i) {
       auto msg = p.value()->recv({});
-      if (!msg.ok()) return msg.status();
+      if (!msg.ok()) { dump_status("multi server recv", msg.status()); return msg.status(); }
       auto st = p.value()->send(msg.value(), {});
-      if (!st.ok()) return st;
+      if (!st.ok()) { dump_status("multi server send", st.status()); return st; }
     }
     return {};
   });
@@ -108,9 +113,10 @@ void test_uds_multi_message_echo() {
     sopt.timeout = std::chrono::milliseconds(500);
     auto st = c.value()->send(duct::Message::from_string(payload), sopt);
     EXPECT_TRUE(st.ok());
-    if (!st.ok()) break;
+    if (!st.ok()) { dump_status("multi client send", st.status()); break; }
     auto echoed = c.value()->recv({});
     EXPECT_TRUE(echoed.ok());
+    if (!echoed.ok()) dump_status("multi client recv", echoed.status());
     if (echoed.ok()) EXPECT_EQ(echoed.value().as_string_view(), payload);
   }
 
@@ -1274,14 +1280,19 @@ void run_channel_pending_channel_count_capped_case(const char* url) {
   std::promise<void> sprayed;
   auto server = std::async(std::launch::async, [&]() -> duct::Result<void> {
     auto p = lis_r.value()->accept();
-    if (!p.ok()) return p.status();
+    if (!p.ok()) { dump_status("cap server accept", p.status()); return p.status(); }
     duct::SendOptions s;
     s.timeout = std::chrono::milliseconds(30000);
     for (std::uint32_t ch = 1; ch <= 2000; ++ch) {
       s.channel_id = ch;
       auto st = p.value()->send(duct::Message::from_string(""), s);
-      if (!st.ok()) return st.status();
+      if (!st.ok()) {
+        std::cerr << "  [cap spray] send #" << ch << " failed\n";
+        dump_status("cap spray send", st.status());
+        return st.status();
+      }
     }
+    std::cerr << "  [cap spray] all 2000 sent\n";
     sprayed.set_value();
     return {};
   });
@@ -1303,10 +1314,17 @@ void run_channel_pending_channel_count_capped_case(const char* url) {
   // The kQueueFull assertion needs the stash cap already crossed, so wait for
   // the spray to finish (bounded) instead of racing it against the recv
   // deadline — under load the client used to observe kTimeout first.
-  sprayed.get_future().wait_for(std::chrono::seconds(30));
+  auto sprayed_f = sprayed.get_future();
+  auto spray_status = sprayed_f.wait_for(std::chrono::seconds(30));
+  std::cerr << "  [cap client] spray future " << std::flush;
+  std::cerr << (spray_status == std::future_status::ready ? "ready" : "NOT ready")
+            << "\n";
   auto m = c.value()->recv(r);
   EXPECT_TRUE(!m.ok());
   if (!m.ok()) {
+    if (m.status().code() != duct::StatusCode::kQueueFull) {
+      dump_status("cap client recv", m.status());
+    }
     EXPECT_EQ(m.status().code(), duct::StatusCode::kQueueFull);
   }
 

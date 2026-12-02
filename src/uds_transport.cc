@@ -8,6 +8,8 @@
 
 #include <cstring>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <atomic>
 #include <condition_variable>
 #include <map>
@@ -32,6 +34,23 @@ namespace duct {
 namespace {
 
 #if !defined(_WIN32)
+
+// Probe-only trace (DUCT_UDS_TRACE=1): print handshake / recv / status events
+// so CI logs show which step of the UDS path failed and why. No-op unless the
+// env var is set.
+inline bool uds_trace() {
+  static const bool on = [] {
+    const char* v = std::getenv("DUCT_UDS_TRACE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return on;
+}
+
+inline void dump_status_local(const char* tag, const Status& s) {
+  std::fprintf(stderr, "  [uds-trace] %s: status=%s msg=\"%s\"\n", tag,
+               std::string(to_string(s.code())).c_str(), s.message().c_str());
+  std::fflush(stderr);
+}
 
 // Socket ownership shared between the pipe and any in-flight send/recv. The
 // fd is only released when no io is registered against it, so close() can
@@ -58,6 +77,7 @@ class UdsPipe final : public Pipe {
     if (!handshake_ready_) {
       auto hs = wire::handshake_client(io_->fd, /*capabilities=*/0);
       if (!hs.ok()) {
+        if (uds_trace()) dump_status_local("uds ctor handshake_client", hs.status());
         std::lock_guard<std::mutex> lock(io_->mu);
         if (!io_->closing) {
           io_->closing = true;
@@ -129,8 +149,19 @@ class UdsPipe final : public Pipe {
         if (!st.ok()) return st.status();
       }
       auto r = wire::read_frame_with_flags(fd, frame_opt.timeout);
-      if (!r.ok()) return r.status();
-      if ((r.value().flags & to_u32(FrameFlags::kCtrl)) == 0) return r;
+      if (!r.ok()) {
+        if (uds_trace()) dump_status_local("uds recv_frame read", r.status());
+        return r.status();
+      }
+      if ((r.value().flags & to_u32(FrameFlags::kCtrl)) != 0) {
+        if (uds_trace()) {
+          std::fprintf(stderr, "  [uds-trace] recv_frame skipped kCtrl frame "
+                               "(%zu bytes)\n", r.value().message.size());
+          std::fflush(stderr);
+        }
+        continue;
+      }
+      return r;
     }
   }
 
@@ -451,6 +482,7 @@ class UdsListener final : public Listener {
     auto hs = wire::handshake_server_stoppable(cfd, server_caps_,
                                                handshake_timeout_, state->closing);
     if (!hs.ok()) {
+      if (uds_trace()) dump_status_local("uds accept handshake", hs.status());
       ::close(cfd);
       finish_accept(state);
       return hs.status();

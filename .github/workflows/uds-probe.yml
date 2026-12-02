@@ -1,0 +1,57 @@
+name: UDS Probe
+
+# Diagnostic workflow for the macOS UDS test failures (nightly red since
+# 2026-11-22). Runs the raw AF_UNIX probe and the instrumented duct_tests on
+# both macOS images with tracing enabled. Not a release gate.
+
+on:
+  push:
+    branches: [ci/uds-probe]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+          - os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Raw AF_UNIX probe
+        run: |
+          clang++ -std=c++17 -Wall -o raw_probe ci-probe/uds_raw_probe.cc -pthread
+          ./raw_probe
+
+      - name: Configure CMake
+        run: >
+          cmake -B build
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_BUILD_TYPE=Release
+          -DDUCT_BUILD_EXAMPLES=OFF
+          -DDUCT_BUILD_TESTS=ON
+          -S .
+
+      - name: Build duct_tests
+        run: cmake --build build --config Release --target duct_tests
+
+      - name: Find duct_tests binary
+        id: bin
+        run: echo "path=$(find build -name duct_tests -type f | head -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Run failing tests with trace
+        env:
+          DUCT_UDS_TRACE: "1"
+        run: ${{ steps.bin.outputs.path }} 2>&1 | tee test-output.log
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: uds-probe-${{ matrix.os }}
+          path: test-output.log
