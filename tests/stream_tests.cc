@@ -1277,7 +1277,6 @@ void run_channel_pending_channel_count_capped_case(const char* url) {
 
   // 2000 distinct channels with empty frames: no bytes are ever charged, only
   // the buffered-channel count can trip.
-  std::promise<void> sprayed;
   auto server = std::async(std::launch::async, [&]() -> duct::Result<void> {
     auto p = lis_r.value()->accept();
     if (!p.ok()) { dump_status("cap server accept", p.status()); return p.status(); }
@@ -1287,13 +1286,13 @@ void run_channel_pending_channel_count_capped_case(const char* url) {
       s.channel_id = ch;
       auto st = p.value()->send(duct::Message::from_string(""), s);
       if (!st.ok()) {
+        // Expected once the client observed the cap and closed: the frames it
+        // did not drain leave the sender with nowhere to put them.
         std::cerr << "  [cap spray] send #" << ch << " failed\n";
         dump_status("cap spray send", st.status());
         return st.status();
       }
     }
-    std::cerr << "  [cap spray] all 2000 sent\n";
-    sprayed.set_value();
     return {};
   });
 
@@ -1309,16 +1308,17 @@ void run_channel_pending_channel_count_capped_case(const char* url) {
   }
 
   duct::RecvOptions r;
-  r.timeout = std::chrono::milliseconds(5000);
+  r.timeout = std::chrono::milliseconds(15000);
   r.channel_id = 3000;  // never sprayed by the server
-  // The kQueueFull assertion needs the stash cap already crossed, so wait for
-  // the spray to finish (bounded) instead of racing it against the recv
-  // deadline — under load the client used to observe kTimeout first.
-  auto sprayed_f = sprayed.get_future();
-  auto spray_status = sprayed_f.wait_for(std::chrono::seconds(30));
-  std::cerr << "  [cap client] spray future " << std::flush;
-  std::cerr << (spray_status == std::future_status::ready ? "ready" : "NOT ready")
-            << "\n";
+  // The kQueueFull assertion needs the stash cap (1024 distinct channels)
+  // already crossed, so the client must drain CONCURRENTLY with the spray —
+  // a ch-3000 recv consumes one wire frame per recv_frame call and stashes
+  // each non-3000 frame, so the stash crosses the channel-count cap as the
+  // frames flow. Waiting for the spray to finish first deadlocks on platforms
+  // whose AF_UNIX send buffer is smaller than the whole spray (macOS ~8 KiB
+  // vs Linux ~200 KiB): the server blocks mid-spray and the promise never
+  // fires, leaving the client with only the buffered prefix (~500 channels,
+  // under the cap) and a kTimeout instead of kQueueFull.
   auto m = c.value()->recv(r);
   EXPECT_TRUE(!m.ok());
   if (!m.ok()) {
