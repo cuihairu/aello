@@ -170,7 +170,12 @@ static int probe_spray() {
 // which (socket state x timeval) combinations XNU rejects so the wire layer's
 // best-effort fallback is grounded in observed behavior, not Linux intuition.
 static int try_timeout(const char* tag, int fd, int opt, long sec, long usec) {
-  struct timeval tv {sec, usec};
+  // Field-by-field with casts: Darwin's suseconds_t is int, Linux's is long —
+  // brace-init narrows and -Wc++11-narrowing rejects the non-constant long on
+  // macOS while accepting it on Linux.
+  struct timeval tv;
+  tv.tv_sec = static_cast<time_t>(sec);
+  tv.tv_usec = static_cast<suseconds_t>(usec);
   errno = 0;
   int rc = ::setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv));
   std::string note;
