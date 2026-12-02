@@ -186,7 +186,12 @@ Result<void> apply_socket_timeout(SocketHandle fd, bool writing,
   }
   int opt = writing ? SO_SNDTIMEO : SO_RCVTIMEO;
   if (::setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv)) != 0) {
-    return Status::io_error("setsockopt(timeout) failed");
+    const int err = errno;
+    return Status::io_error("setsockopt(timeout) failed: " +
+                            std::string(std::strerror(err)) +
+                            " (fd=" + std::to_string(fd) +
+                            (writing ? " SND" : " RCV") +
+                            " ms=" + std::to_string(timeout.count()) + ")");
   }
 #endif
   return {};
